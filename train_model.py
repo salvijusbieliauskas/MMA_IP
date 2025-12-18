@@ -52,20 +52,15 @@ def transform_price(values):
 
 
 def inverse_transform_price(values):
-    global _PRICE_MAX
+    # REMOVE all clipping that uses training data statistics
     if TARGET_TRANSFORM == "log":
-        upper_clip = None
-        if _PRICE_MAX is not None:
-            upper_clip = np.log1p(_PRICE_MAX * PRICE_CLIP_MULTIPLIER)
-        if upper_clip is not None:
-            values = np.minimum(values, upper_clip)
         predictions = np.expm1(values)
     else:
         values = np.maximum(values, 0)
         predictions = values ** 2
+    
     predictions = np.maximum(predictions, 0)
-    if _PRICE_MAX is not None:
-        predictions = np.minimum(predictions, _PRICE_MAX * PRICE_CLIP_MULTIPLIER)
+    # REMOVED: No clipping based on training data
     return predictions
 
 
@@ -121,15 +116,14 @@ def prepare_features_and_target(train_df, val_df, test_df):
 
     print(f"Training features shape: {X_train.shape}")
     print(f"Training target shape: {y_train.shape}")
-    print(f"Target price range: €{y_train.min():,.0f} - €{y_train.max():,.0f}")
+    print(f"Target price range (training only): €{y_train.min():,.0f} - €{y_train.max():,.0f}")
 
+    # IMPORTANT: Avoid data leakage — set global price min/max using training targets only.
     global _PRICE_MIN, _PRICE_MAX
-    combined_targets = np.concatenate([y_train, y_val, y_test])
-    _PRICE_MIN = float(combined_targets.min())
-    _PRICE_MAX = float(combined_targets.max())
+    _PRICE_MIN = float(np.min(y_train)) if y_train.size else None
+    _PRICE_MAX = float(np.max(y_train)) if y_train.size else None
 
     return X_train, y_train_transformed, X_val, y_val_transformed, X_test, y_test_transformed, feature_cols, (y_train, y_val, y_test)
-
 
 def create_model():
     print("\nCreating neural network model...")
@@ -301,15 +295,23 @@ def save_model(model, feature_cols):
         'model': model,
         'feature_columns': feature_cols,
         'random_state': RANDOM_STATE,
-        'price_min': _PRICE_MIN,
-        'price_max': _PRICE_MAX,
+        # REMOVED: 'price_min' and 'price_max' - no longer needed
     }
 
     with open(MODEL_PATH, 'wb') as f:
         pickle.dump(model_data, f)
-
+    
     print("Model saved successfully!")
 
+def load_model_from_disk():
+    # REMOVED: global _PRICE_MIN, _PRICE_MAX
+    if not MODEL_PATH.exists():
+        return None
+    with open(MODEL_PATH, 'rb') as f:
+        model_data = pickle.load(f)
+    # REMOVED: _PRICE_MIN = model_data.get('price_min', _PRICE_MIN)
+    # REMOVED: _PRICE_MAX = model_data.get('price_max', _PRICE_MAX)
+    return model_data
 
 def load_model_from_disk():
     global _PRICE_MIN, _PRICE_MAX
@@ -585,14 +587,14 @@ def main():
     model = create_model()
 
     model, best_epoch, training_history = train_model(
-        model,
-        X_train,
-        y_train_transformed,
-        y_train,
-        X_val,
-        y_val_transformed,
-        y_val
-    )
+        model=model,
+        X_train=X_train,
+        y_train=y_train_transformed,    # Use transformed targets for training
+        y_train_actual=y_train,         # Original targets for MAE calculation
+        X_val=X_val,
+        y_val=y_val_transformed,        # Use transformed targets for validation scoring
+        y_val_actual=y_val,             # Original targets for MAE calculation
+    )   
 
     generate_training_plots(training_history)
 

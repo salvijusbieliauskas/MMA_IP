@@ -503,25 +503,23 @@ def encodeCategoricals(dataFrame: pd.DataFrame, categoricalCols: list[str], cate
 
 def prepareForMl(trainDf: pd.DataFrame, valDf: pd.DataFrame, testDf: pd.DataFrame, tagFeatureCols: list[str]) -> dict[str, pd.DataFrame]:
     numericCols = [
-        col for col in [
-            "price_eur",
-            "bedrooms",
-            "bathrooms",
-            "indoor_surface_sqm",
-            "outdoor_surface_sqm",
-            "total_surface",
-            "feature_count",
-            "description_length",
-            "number_of_images",
-            "average_brightness",
-            "average_contrast",
-            "avg_red",
-            "avg_green",
-            "avg_blue",
-        ]
-    if col in trainDf.columns and col in valDf.columns and col in testDf.columns
-]
+        "price_eur",
+        "bedrooms",
+        "bathrooms",
+        "indoor_surface_sqm",
+        "outdoor_surface_sqm",
+        "total_surface",
+        "feature_count",
+        "description_length",
+        "number_of_images",
+        "average_brightness",
+        "average_contrast",
+        "avg_red",
+        "avg_green",
+        "avg_blue",
+    ]
 
+    numericCols = [col for col in numericCols if col in trainDf.columns]
     binaryCols = ["has_pool", "has_sea_view", "has_garage", "has_close_to_town", "has_outdoor_surface"] + tagFeatureCols
     categoricalCols = ["location", "property_type"]
     identifierCols = ["reference"]
@@ -592,7 +590,7 @@ def baselineSanityCheck(trainDf: pd.DataFrame, valDf: pd.DataFrame, featureCols:
     rmse = float(np.sqrt(np.mean((valPreds - valDf["price_eur"]) ** 2)))
     print(f"Validation MAE: {mae:,.2f}")
     print(f"Validation RMSE: {rmse:,.2f}")
-#TESTAVIMUI
+
 
 
 def main() -> None:
@@ -612,12 +610,33 @@ def main() -> None:
     print("3")
     textFeatures = extractTextFeatures(baseDf)
     print("4")
+
+
+    ### DEBUG !!!! ####
     imageFeatures = extractImageFeatures(baseDf)
     dataFrame = (
         baseDf.merge(textFeatures, on="reference", how="left")
         .merge(imageFeatures, on="reference", how="left")
     )
-    dataFrame["total_surface"] = dataFrame["indoor_surface_sqm"] + dataFrame["outdoor_surface_sqm"]
+
+
+    dataFrame["total_surface"] = dataFrame["indoor_surface_sqm"] + dataFrame["outdoor_surface_sqm"].fillna(0)
+    # Price per square meter validation (diagnostic only on full dataset).
+    # The actual price-per-sqm filtering will be applied later on the residential/UI-ready subset
+    dataFrame["price_per_sqm"] = dataFrame["price_eur"] / dataFrame["total_surface"]
+    print("\n=== PRICE PER SQM DEBUG (full dataset, diagnostic) ===")
+    print(f"Total properties: {len(dataFrame)}")
+    print(f"price_per_sqm NaN: {dataFrame['price_per_sqm'].isna().sum()}")
+    print(f"price_per_sqm 0 or negative: {(dataFrame['price_per_sqm'] <= 0).sum()}")
+    print("\nPrice per sqm percentiles:")
+    for p in [0, 0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 1]:
+        val = dataFrame['price_per_sqm'].quantile(p)
+        print(f"  {p*100:2.0f}%: €{val:,.0f}/m²")
+    too_low = (dataFrame['price_per_sqm'] < 150).sum()
+    too_high = (dataFrame['price_per_sqm'] > 10000).sum()
+    print(f"\nProperties with <€150/m²: {too_low}")
+    print(f"Properties with >€10,000/m²: {too_high}")
+    print(f"Price per sqm validation (diagnostic): { (~(dataFrame['price_per_sqm'].isna()) ).sum() } non-NaN entries")
     #NA values kad butu NA
     dataFrame["has_outdoor_surface"] = dataFrame["outdoor_surface_sqm"].notna().astype(int)
     fullCount = len(dataFrame)
@@ -642,11 +661,287 @@ def main() -> None:
     print(f"Eilutes Pries filtravimo: {fullCount}")
     print(f"Po residential filtravimo: {residentialCount}")
     print(f"Po UI filtravimo: {uiReadyCount}")
-    
+    # Bedroom-bathroom ratio checks
+    uiReadyDf["bed_bath_ratio"] = uiReadyDf["bedrooms"] / uiReadyDf["bathrooms"]
+    reasonable_ratio = uiReadyDf["bed_bath_ratio"].between(0.5, 5)
+    print(f"Bedroom-bathroom ratio: {reasonable_ratio.sum()}/{len(uiReadyDf)} reasonable ratios")
+    # Location standardization metrics
+    unique_locations = uiReadyDf["location"].nunique()
+    location_counts = uiReadyDf["location"].value_counts()
+    print(f"Location standardization: {unique_locations} unique locations, top: {location_counts.head(3).to_dict()}")
+
 
     drop_unneeded_columns(uiReadyDf).to_csv(BASE_DIR / "residentialUIReady.csv", index=False)
     print("Saved residentialUIReady.csv")
 
+    # Apply price-per-sqm filtering on the residential/UI-ready subset (safer placement)
+    # Only require bounds for listings that have an indoor surface; leave plots or missing surfaces alone.
+    uiReadyDf["price_per_sqm"] = uiReadyDf["price_eur"] / uiReadyDf["total_surface"]
+
+    # DEBUG: Add these lines here
+    print(f"\n=== DEBUG: PRICE-PER-SQM FILTER ANALYSIS ===")
+    print(f"UI-ready properties total: {len(uiReadyDf)}")
+    print(f"Properties with indoor_surface_sqm > 0: {(uiReadyDf['indoor_surface_sqm'] > 0).sum()}")
+    print(f"Properties with indoor_surface_sqm = 0: {(uiReadyDf['indoor_surface_sqm'] == 0).sum()}")
+    print(f"Properties with indoor_surface_sqm NaN: {uiReadyDf['indoor_surface_sqm'].isna().sum()}")
+    print(f"Properties with total_surface > 0: {(uiReadyDf['total_surface'] > 0).sum()}")
+    print(f"Properties with total_surface = 0: {(uiReadyDf['total_surface'] == 0).sum()}")
+    print(f"Properties with total_surface NaN: {uiReadyDf['total_surface'].isna().sum()}")
+
+    if (uiReadyDf['indoor_surface_sqm'] > 0).sum() > 0:
+        indoor_props = uiReadyDf[uiReadyDf['indoor_surface_sqm'] > 0]
+        print(f"\nPrice-per-sqm range for indoor properties:")
+        print(f"  Min: €{indoor_props['price_per_sqm'].min():.0f}/m²")
+        print(f"  25%: €{indoor_props['price_per_sqm'].quantile(0.25):.0f}/m²")
+        print(f"  Median: €{indoor_props['price_per_sqm'].median():.0f}/m²")
+        print(f"  75%: €{indoor_props['price_per_sqm'].quantile(0.75):.0f}/m²")
+        print(f"  Max: €{indoor_props['price_per_sqm'].max():.0f}/m²")
+        print(f"  Mean: €{indoor_props['price_per_sqm'].mean():.0f}/m²")
+        
+        # Count how many are outside bounds
+        below_lower = (indoor_props['price_per_sqm'] < 100).sum()
+        above_upper = (indoor_props['price_per_sqm'] > 10000).sum()
+        print(f"\nProperties with price-per-sqm < €100: {below_lower}")
+        print(f"Properties with price-per-sqm > €10,000: {above_upper}")
+        print(f"Total to be removed by price-per-sqm filter: {below_lower + above_upper}")
+
+    has_indoor_ui = uiReadyDf["indoor_surface_sqm"] > 0
+    price_sqm_lower = 100
+    price_sqm_upper = 10000
+    # Build boolean mask aligned to uiReadyDf index
+    valid_price_sqm_ui = pd.Series(True, index=uiReadyDf.index)
+    if has_indoor_ui.any():
+        indoor_idx = uiReadyDf.index[has_indoor_ui]
+        valid_vals = uiReadyDf.loc[indoor_idx, "price_per_sqm"].between(price_sqm_lower, price_sqm_upper)
+        valid_price_sqm_ui.loc[indoor_idx] = valid_vals
+    removed_price_sqm = int((~valid_price_sqm_ui).sum())
+    if removed_price_sqm:
+        uiReadyDf = uiReadyDf[valid_price_sqm_ui].copy().reset_index(drop=True)
+    print(f"Applied price-per-sqm filter on UI-ready: removed {removed_price_sqm} entries; {len(uiReadyDf)} remain")
+
+    # Advanced cleaning operations
+    print("\n=== ADVANCED CLEANING ===")
+    
+    ### DEBUG ###
+    # Delete price-per-sqm outliers
+    
+    
+    
+    # Filter out bedroom-bathroom ratio violations
+    valid_ratio = uiReadyDf["bed_bath_ratio"].between(0.3, 4)
+    uiReadyDf = uiReadyDf[valid_ratio].copy()
+    print(f"Removed {sum(~valid_ratio)} bedroom-bathroom ratio violations")
+    
+    # Standardize location names instead of showing messy variants
+    def standardize_location(loc):
+        if pd.isna(loc):
+            return loc
+        loc_str = str(loc).strip()
+        # Remove common suffixes and standardize
+        loc_str = loc_str.replace("City", "").replace("Town", "").replace("Village", "").strip()
+        loc_str = loc_str.split(",")[0].strip()  # Take first part before comma
+        loc_str = loc_str.title()  # Capitalize properly
+        return loc_str
+    
+    uiReadyDf["location_standardized"] = uiReadyDf["location"].apply(standardize_location)
+    print(f"Standardized {len(uiReadyDf)} location names")
+    
+    # Show standardization results
+    unique_before = uiReadyDf["location"].nunique()
+    unique_after = uiReadyDf["location_standardized"].nunique()
+    print(f"Location unique values: {unique_before} → {unique_after}")
+
+    # Property type vs surface area boundaries
+    surface_rules = {
+        "Apartment": (20, 300),
+        "Villa": (80, 2000),
+        "House": (50, 1500),
+        "Townhouse": (60, 800)
+    }
+    
+    valid_surface = pd.Series(True, index=uiReadyDf.index)
+    for prop_type, (min_sq, max_sq) in surface_rules.items():
+        mask = uiReadyDf["property_type"] == prop_type
+        type_mask = (uiReadyDf["indoor_surface_sqm"] >= min_sq) & (uiReadyDf["indoor_surface_sqm"] <= max_sq)
+        valid_surface = valid_surface & (~mask | type_mask)
+    
+    uiReadyDf = uiReadyDf[valid_surface].copy()
+    print(f"Removed {sum(~valid_surface)} properties with surface area outside type boundaries")
+    
+    # Feature consistency: has_pool=1 requires outdoor_surface_sqm > 0
+    #should_have_outdoor = uiReadyDf["property_type"].isin(["Villa", "House", "Townhouse"])
+    #pool_inconsistency = (uiReadyDf["has_pool"] == 1) & should_have_outdoor & (uiReadyDf["outdoor_surface_sqm"].fillna(0) <= 0)
+    #uiReadyDf = uiReadyDf[~pool_inconsistency].copy()
+    #print(f"Removed {sum(pool_inconsistency)} properties with pool but no outdoor surface")
+
+    # Cross-feature logical consistency validation
+    logical_checks = {
+        "bedrooms_without_indoor": (uiReadyDf["bedrooms"] > 0) & (uiReadyDf["indoor_surface_sqm"].isna()),
+        "outdoor_without_total": (uiReadyDf["outdoor_surface_sqm"] > 0) & (uiReadyDf["total_surface"].isna()),
+        "price_without_surface": (uiReadyDf["price_eur"] > 0) & (uiReadyDf["total_surface"].isna())
+    }
+
+    print("\n=== CRITICAL VALIDATIONS ===")
+    
+    # 1. Price consistency check (€10 vs €10,000,000)
+    price_q01 = uiReadyDf["price_eur"].quantile(0.01)
+    price_q95 = uiReadyDf["price_eur"].quantile(0.95)
+    price_anomalies = (uiReadyDf["price_eur"] < price_q01) | (uiReadyDf["price_eur"] > price_q95)
+    print(f"Price anomalies (outside 1-95%): {price_anomalies.sum()} entries")
+    uiReadyDf = uiReadyDf[~price_anomalies].copy().reset_index(drop=True)
+    price_q01 = uiReadyDf["price_eur"].quantile(0.01)
+    # show extremes relative to the 99th percentile (not 95th)
+    price_q99 = uiReadyDf["price_eur"].quantile(0.99)
+    price_anomalies = (uiReadyDf["price_eur"] < price_q01) | (uiReadyDf["price_eur"] > price_q99)
+    # Show extreme examples
+    if price_anomalies.sum() > 0:
+        print("  Extreme prices found:")
+        for idx in uiReadyDf[price_anomalies].nsmallest(3, "price_eur").index:
+            print(f"    €{uiReadyDf.loc[idx, 'price_eur']:,.0f} - {uiReadyDf.loc[idx, 'property_type']}")
+        for idx in uiReadyDf[price_anomalies].nlargest(3, "price_eur").index:
+            print(f"    €{uiReadyDf.loc[idx, 'price_eur']:,.0f} - {uiReadyDf.loc[idx, 'property_type']}")
+    
+    # 2. Property type vs feature validation
+    print("\nProperty type vs feature anomalies:")
+    
+    # Apartments with huge gardens
+    apt_large_outdoor = (uiReadyDf["property_type"] == "Apartment") & (uiReadyDf["outdoor_surface_sqm"] > 100)
+    print(f"  Apartments with >100sqm outdoor: {apt_large_outdoor.sum()}")
+    
+    # Villas/Houses with tiny indoor but large outdoor
+    size_mismatch = (uiReadyDf["property_type"].isin(["Villa", "House"])) & \
+                    (uiReadyDf["outdoor_surface_sqm"] > uiReadyDf["indoor_surface_sqm"] * 5)
+    print(f"  Houses/Villas with outdoor 5x larger than indoor: {size_mismatch.sum()}")
+    
+    # Plots with bedrooms/bathrooms
+    plots_with_rooms = (uiReadyDf["property_type"] == "Plot") & \
+                       (uiReadyDf["bedrooms"].notna() | uiReadyDf["bathrooms"].notna())
+    print(f"  Plots with bedrooms/bathrooms: {plots_with_rooms.sum()}")
+    
+    # 3. Image vs property validation
+    print("\nImage vs property validation:")
+    
+    # Properties with 0 images but high price
+    no_images_high_price = (uiReadyDf["number_of_images"] == 0) & (uiReadyDf["price_eur"] > 100000)
+    print(f"  High price (>€100k) with 0 images: {no_images_high_price.sum()}")
+    
+    # Plot lands with interior photos (shouldn't have many interior features)
+    if "avg_red" in uiReadyDf.columns:
+        plots_with_interior = (uiReadyDf["property_type"] == "Plot") & \
+                              (uiReadyDf["avg_red"].notna()) & \
+                              (uiReadyDf["avg_red"] > 100)  # Bright interior colors
+        print(f"  Plots with interior-like photos: {plots_with_interior.sum()}")
+    
+    # Commercial properties with bedroom photos
+    commercial_with_bedroom_photos = (uiReadyDf["property_type"] == "Commercial") & \
+                                     (uiReadyDf["avg_red"].between(100, 200)) & \
+                                     (uiReadyDf["avg_green"].between(100, 200)) & \
+                                     (uiReadyDf["avg_blue"].between(100, 200))
+    if "avg_red" in uiReadyDf.columns:
+        print(f"  Commercial with residential-like photos: {commercial_with_bedroom_photos.sum()}")
+
+    
+    # Actually remove all detected anomalies
+    anomalies_to_remove = (
+        apt_large_outdoor | 
+        size_mismatch | 
+        plots_with_rooms | 
+        no_images_high_price
+    )
+    if "avg_red" in uiReadyDf.columns:
+        anomalies_to_remove = anomalies_to_remove | plots_with_interior | commercial_with_bedroom_photos
+
+    uiReadyDf = uiReadyDf[~anomalies_to_remove].copy()
+    print(f"Removed {anomalies_to_remove.sum()} additional anomaly entries")
+
+    
+    # Auto-flag suspicious entries
+    #suspicious_mask = price_anomalies | apt_large_outdoor | size_mismatch | plots_with_rooms | no_images_high_price
+    #print(f"\nTotal suspicious entries flagged: {suspicious_mask.sum()}")
+    #print(f"  ({suspicious_mask.sum()/len(uiReadyDf)*100:.1f}% of dataset)")
+
+    # Recompute logical checks masks on the current uiReadyDf so indices align
+    logical_checks = {
+        "bedrooms_without_indoor": (uiReadyDf["bedrooms"] > 0) & (uiReadyDf["indoor_surface_sqm"].isna()),
+        "outdoor_without_total": (uiReadyDf["outdoor_surface_sqm"] > 0) & (uiReadyDf["total_surface"].isna()),
+        "price_without_surface": (uiReadyDf["price_eur"] > 0) & (uiReadyDf["total_surface"].isna()),
+    }
+
+    for check_name, check_mask in logical_checks.items():
+        # compute fresh mask for the current dataframe and then remove rows
+        inconsistencies = int(check_mask.sum()) if hasattr(check_mask, 'sum') else 0
+        print(f"Logical check '{check_name}': {inconsistencies} inconsistencies found")
+        if inconsistencies:
+            uiReadyDf = uiReadyDf[~check_mask].copy().reset_index(drop=True)
+
+    # Simple sanity checks
+    print("\n=== SANITY CHECKS ===")
+    
+    # Price vs surface ratio flags
+    uiReadyDf["price_surface_ratio"] = uiReadyDf["price_eur"] / uiReadyDf["total_surface"]
+    price_surface_outliers = uiReadyDf["price_surface_ratio"] > uiReadyDf["price_surface_ratio"].quantile(0.99)
+    print(f"Price vs surface outliers: {price_surface_outliers.sum()} entries above 99th percentile")
+    
+    # Bedroom count vs property type validation
+    for prop_type in ["Apartment", "House", "Villa"]:
+        if prop_type in uiReadyDf["property_type"].values:
+            type_mask = uiReadyDf["property_type"] == prop_type
+            max_bedrooms = uiReadyDf.loc[type_mask, "bedrooms"].max()
+            print(f"{prop_type} max bedrooms: {max_bedrooms}")
+    
+    # Location name clustering
+    location_variants = {}
+    for loc in uiReadyDf["location"].unique():
+        if pd.isna(loc):
+            continue
+        base_name = str(loc).split(",")[0].strip().lower()
+        location_variants.setdefault(base_name, []).append(loc)
+    
+    multi_variant_locations = {k: v for k, v in location_variants.items() if len(v) > 1}
+    print(f"Location name clusters: {len(multi_variant_locations)} base names with multiple variants")
+    for base, variants in list(multi_variant_locations.items())[:3]:
+        print(f"  '{base}': {variants}")
+    
+    # Automatic outlier visualization reports
+    outlier_cols = ["price_eur", "indoor_surface_sqm", "bedrooms", "bathrooms"]
+    for col in outlier_cols:
+        if col in uiReadyDf.columns:
+            q1 = uiReadyDf[col].quantile(0.25)
+            q3 = uiReadyDf[col].quantile(0.75)
+            iqr = q3 - q1
+            outliers = ((uiReadyDf[col] < (q1 - 1.5 * iqr)) | (uiReadyDf[col] > (q3 + 1.5 * iqr))).sum()
+            print(f"{col} IQR outliers: {outliers} entries")
+
+    # Duplicate detection rates (conservative): group by key+surface bin, only drop when
+    # group members have similar prices (low relative price spread). Keeps best row per group.
+    duplicate_cols = ["location_standardized", "property_type", "bedrooms", "bathrooms"]
+    # Surface group in 10 sqm bins; use -1 for missing surfaces so they don't mix with numeric bins
+    surface_vals = uiReadyDf["indoor_surface_sqm"].fillna(-1)
+    uiReadyDf["surface_group"] = (surface_vals // 10).astype(int) * 10
+
+    keep_mask = pd.Series(True, index=uiReadyDf.index)
+    grouped = uiReadyDf.groupby(duplicate_cols + ["surface_group"], dropna=False)
+    removed_dup_count = 0
+    for _, group in grouped:
+        if len(group) <= 1:
+            continue
+        # If prices are similar (relative std dev <= 0.20) consider duplicates
+        median_price = group["price_eur"].median()
+        if pd.isna(median_price) or median_price == 0:
+            continue
+        price_std = group["price_eur"].std(ddof=0)
+        rel_spread = price_std / median_price if price_std and median_price else 0
+        if rel_spread <= 0.25:
+            # choose best record to keep: prefer more images, then non-null indoor_surface, then highest price
+            best_idx = group["number_of_images"].fillna(0).idxmax()
+            # mark other indices for removal
+            to_drop = [i for i in group.index if i != best_idx]
+            keep_mask.loc[to_drop] = False
+            removed_dup_count += len(to_drop)
+
+    if removed_dup_count:
+        uiReadyDf = uiReadyDf[keep_mask].copy().reset_index(drop=True)
+    print(f"Duplicate detection: {removed_dup_count} potential duplicates removed (conservative) ")
     
     statsCols = ["bedrooms", "bathrooms", "indoor_surface_sqm", "outdoor_surface_sqm"]
     print(uiReadyDf[statsCols].describe().transpose())
@@ -668,8 +963,11 @@ def main() -> None:
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "uiReadyPropertyTypeBar.png")
     plt.close()
+
     #Train/Val/Test
     uiTrainRaw, uiValRaw, uiTestRaw = splitDataset(uiReadyDf, verbose=False)
+
+
     print(f"UI padalinam i: train: {len(uiTrainRaw)}, val: {len(uiValRaw)}, test: {len(uiTestRaw)}")
     for splitName, splitDf in zip(
         ["train", "val", "test"],
@@ -688,11 +986,13 @@ def main() -> None:
     print("8")
     plotBoxplotsBeforeAfter(uiReadyDf, visualAfterDf, ["price_eur", "indoor_surface_sqm"])
     print("9")
-    plotCorrelationHeatmaps(uiReadyDf, visualAfterDf, histColumns)
+    plotCorrelationHeatmaps(uiReadyDf, visualAfterDf, histColumns)  
+
 
     logDataQuality(uiReadyDf, numericOverviewCols + ["total_surface"])
 
-    trainDf, valDf, testDf = splitDataset(uiReadyDf)
+    trainDf, valDf, testDf = uiTrainRaw, uiValRaw, uiTestRaw
+    
     trainDf = removeOutliersIqr(trainDf, ["price_eur", "indoor_surface_sqm"])
     correlations = computePriceCorrelations(trainDf, CONTINUOUS_FEATURES)
     keptContinuous = [col for col, corr in correlations.items() if abs(corr) >= 0.1]
@@ -701,7 +1001,10 @@ def main() -> None:
         col for col in keptContinuous if col in processedSplits["train"].columns and col != "price_eur"
     ]
     baselineSanityCheck(processedSplits["train"], processedSplits["val"], baselineFeatureCols)
-
+    # Feature engineering quality scores
+    feature_coverage = processedSplits["train"].notna().mean()
+    high_coverage = (feature_coverage > 0.8).sum()
+    print(f"Feature engineering: {high_coverage}/{len(feature_coverage)} features with >80% coverage")
     for splitName, splitDf in processedSplits.items():
         outputPath = BASE_DIR / f"processed_{splitName}.csv"
         drop_unneeded_columns(splitDf).to_csv(outputPath, index=False)
